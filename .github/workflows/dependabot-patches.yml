@@ -1,0 +1,104 @@
+name: Dependabot patches
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependabot-patches-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  eligibility:
+    name: Identify a Dependabot patch
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.repository.visibility == 'public' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      patch: ${{ steps.metadata.outputs.update-type == 'version-update:semver-patch' && steps.files.outputs.manifests_only == 'true' }}
+    steps:
+      - name: Check changed paths
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          files=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100")
+          if jq -e '[.[][]] | length > 0 and all(
+            .status == "modified" and
+            (.filename == "package.json" or .filename == "package-lock.json")
+          )' <<<"$files" >/dev/null; then
+            echo "manifests_only=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Read verified Dependabot metadata
+        if: steps.files.outputs.manifests_only == 'true'
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+  tests:
+    name: Test and build
+    needs: eligibility
+    if: >-
+      always() && github.event.repository.visibility == 'public' &&
+      (github.event_name == 'workflow_dispatch' || needs.eligibility.outputs.patch == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify the tested merge revision
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          parents=$(git cat-file -p HEAD | sed -n 's/^parent //p' | paste -sd ' ' -)
+          test "$parents" = "$BASE_SHA $HEAD_SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - run: node --test test/*.test.cjs
+
+  merge:
+    name: Merge the tested patch
+    needs: [eligibility, tests]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.repository.visibility == 'public' &&
+      needs.eligibility.outputs.patch == 'true' && needs.tests.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Squash merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          current_base=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BASE_REF" --jq .commit.sha)
+          if [[ "$current_base" != "$BASE_SHA" ]]; then
+            echo "Base branch advanced after testing. Wait for Dependabot to rebase and retest."
+            exit 1
+          fi
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD_SHA"
